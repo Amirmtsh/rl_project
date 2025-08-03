@@ -1,0 +1,5 @@
+# Hyperparameters for training
+EPISODES = 10000
+ALPHA = 0.01
+ARCHIVE_PROB = 0.3
+CURIOSITY_THRESHOLD = 0.1
