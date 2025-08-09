@@ -14,11 +14,29 @@ from agents.icm import ICM
 from explorer.archive import StateArchive
 from utils import ReplayBuffer
 
-def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experiment_name=None):
+def convert_numpy_types(obj):
+    """Convert numpy types to native Python types for JSON serialization"""
+    if isinstance(obj, np.integer):
+        return int(obj)
+    elif isinstance(obj, np.floating):
+        return float(obj)
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    elif isinstance(obj, dict):
+        return {key: convert_numpy_types(value) for key, value in obj.items()}
+    elif isinstance(obj, list):
+        return [convert_numpy_types(item) for item in obj]
+    else:
+        return obj
+
+def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experiment_name=None, enable_archive=True):
     """Run I-GO-Explore with MADDPG agents on specified environment"""
     
     if experiment_name is None:
-        experiment_name = f"maddpg_igo_explore_{env_type}"
+        if enable_archive:
+            experiment_name = f"maddpg_igo_explore_{env_type}"
+        else:
+            experiment_name = f"maddpg_baseline_{env_type}"
     
     # === Config ===
     EPISODES = 500 if env_type == "simple_spread" else 800  # More episodes for harder env
@@ -106,20 +124,23 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
     for icm in icms:
         icm.to(device)
 
-    print(f"🚀 Starting MADDPG I-GO-Explore training on {env_info['name']}")
+    print(f"🚀 Starting MADDPG {'+ I-GO-Explore' if enable_archive else 'Baseline'} training on {env_info['name']}")
     print(f"💻 Device: {device}")
+    print(f"📚 Archive: {'Enabled' if enable_archive else 'Disabled'}")
     print()
 
     # === Training Statistics ===
+    algorithm_name = 'MADDPG + I-GO-Explore' if enable_archive else 'MADDPG Baseline'
     results = {
-        'algorithm': 'MADDPG + I-GO-Explore',
+        'algorithm': algorithm_name,
         'environment': env_info,
         'config': {
             'episodes': EPISODES,
             'max_steps': MAX_STEPS,
             'alpha': ALPHA,
-            'archive_prob': ARCHIVE_PROB,
-            'curiosity_threshold': CURIOSITY_THRESHOLD
+            'archive_prob': ARCHIVE_PROB if enable_archive else 0.0,
+            'curiosity_threshold': CURIOSITY_THRESHOLD,
+            'enable_archive': enable_archive
         },
         'episodes': [],
         'episode_rewards': [],
@@ -129,7 +150,13 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
         'unique_cells': [],
         'archive_pops': [],
         'buffer_size': [],
-        'training_time': 0
+        'training_time': 0,
+        # New exploration tracking metrics
+        'action_entropy': [],
+        'policy_entropy': [],
+        'unique_state_positions': [],
+        'episode_lengths': [],
+        'exploration_bonus_triggered': []
     }
     
     start_time = time.time()
@@ -138,8 +165,9 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
     step_count = 0
 
     for episode in range(EPISODES):
-        # I-GO-Explore: Two phases alternation
-        use_archive = (episode > 10 and 
+        # I-GO-Explore: Two phases alternation (only if archive is enabled)
+        use_archive = (enable_archive and 
+                       episode > 10 and 
                        random.random() < ARCHIVE_PROB and 
                        len(archive.buffer) > 0)
         
@@ -168,6 +196,11 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
         episode_rewards = {agent: 0.0 for agent in agent_names}
         episode_intrinsic_rewards = {agent: 0.0 for agent in agent_names}
         episode_steps = 0
+        
+        # Episode-level exploration tracking
+        episode_actions = []
+        unique_positions = set()
+        exploration_bonus_count = 0
 
         for step in range(MAX_STEPS):
             step_count += 1
@@ -211,6 +244,9 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
                         actions[agent] = action
                 else:
                     actions[agent] = 0 if action_type == "discrete" else np.zeros(act_dim)
+            
+            # Track actions for diversity analysis
+            episode_actions.extend(list(actions.values()))
 
             # Step environment
             next_obs, rewards, terminations, truncations, infos = env.step(actions)
@@ -263,6 +299,10 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
                     intrinsic_rewards[agent] = int_r
                     episode_intrinsic_rewards[agent] += int_r
                     
+                    # Track curiosity effectiveness (bonus threshold triggered)
+                    if int_r > CURIOSITY_THRESHOLD:
+                        exploration_bonus_count += 1
+                    
                     icms[i].update(obs_tensor, act_tensor, next_obs_tensor)
                 else:
                     intrinsic_rewards[agent] = 0.0
@@ -274,6 +314,35 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
                 int_r = intrinsic_rewards.get(agent, 0.0)
                 total_r[agent] = ext_r + ALPHA * int_r
                 episode_rewards[agent] += ext_r
+            
+            # Track unique positions (extract from observations)
+            try:
+                if env_type == "simple_spread":
+                    # For simple spread, agent positions are typically in the first 2-4 dimensions of observation
+                    for agent in agent_names:
+                        if agent in obs and len(obs[agent]) >= 2:
+                            # Extract position (usually first 2 dimensions are x, y coordinates)
+                            pos = tuple(np.round(obs[agent][:2], 1))  # Round to 1 decimal for discrete tracking
+                            unique_positions.add(pos)
+                elif env_type == "predator_prey":
+                    # For predator-prey, positions are also in the first dimensions
+                    for agent in agent_names:
+                        if agent in obs and len(obs[agent]) >= 2:
+                            # Extract position from observation
+                            pos = tuple(np.round(obs[agent][:2], 1))
+                            unique_positions.add(pos)
+                else:
+                    # Generic position tracking: use first 2 dimensions as position proxy
+                    for agent in agent_names:
+                        if agent in obs and len(obs[agent]) >= 2:
+                            pos = tuple(np.round(obs[agent][:2], 1))
+                            unique_positions.add(pos)
+            except Exception as e:
+                # If position extraction fails, use a hash of the full observation as a position proxy
+                for agent in agent_names:
+                    if agent in obs:
+                        obs_hash = hash(tuple(np.round(obs[agent], 2)))
+                        unique_positions.add(obs_hash)
 
             # Store experience
             obs_list = [obs[agent] for agent in agent_names]
@@ -286,9 +355,9 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
             
             buffer.push(obs_list, actions_list, rewards_list, next_obs_list)
 
-            # Add to archive
+            # Add to archive (only if archive is enabled)
             avg_intrinsic_reward = np.mean(list(intrinsic_rewards.values()))
-            if avg_intrinsic_reward > CURIOSITY_THRESHOLD:
+            if enable_archive and avg_intrinsic_reward > CURIOSITY_THRESHOLD:
                 archive_score = avg_intrinsic_reward + episode_steps * 0.01
                 archive.add(get_state(env), archive_score, episode_steps)
 
@@ -317,16 +386,71 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
         results['unique_cells'].append(archive_stats['unique_cells'])
         results['buffer_size'].append(len(buffer))
         
+        # Collect new exploration metrics
+        # Action diversity (entropy of actions taken)
+        if episode_actions:
+            if action_type == "discrete":
+                # For discrete actions, calculate entropy
+                action_counts = {}
+                for action in episode_actions:
+                    if isinstance(action, np.ndarray):
+                        action = action.item() if action.size == 1 else tuple(action)
+                    action_counts[action] = action_counts.get(action, 0) + 1
+                total_actions = len(episode_actions)
+                action_entropy = -sum((count/total_actions) * np.log(count/total_actions + 1e-8) 
+                                    for count in action_counts.values())
+            else:
+                # For continuous actions, use standard deviation as diversity measure
+                action_array = np.array(episode_actions)
+                if action_array.ndim > 1:
+                    action_entropy = np.mean(np.std(action_array, axis=0))
+                else:
+                    action_entropy = np.std(action_array)
+        else:
+            action_entropy = 0.0
+        
+        # Policy entropy (use exploration noise as proxy)
+        policy_entropy_value = exploration_noise
+        
+        # State coverage (unique positions visited)
+        unique_state_positions = len(unique_positions)
+        
+        # Episode length
+        episode_length = episode_steps
+        
+        # Exploration bonus effectiveness (normalized by episode length)
+        exploration_bonus_rate = exploration_bonus_count / max(episode_length, 1)
+        
+        # Store new metrics
+        results['action_entropy'].append(action_entropy)
+        results['policy_entropy'].append(policy_entropy_value)
+        results['unique_state_positions'].append(unique_state_positions)
+        results['episode_lengths'].append(episode_length)
+        results['exploration_bonus_triggered'].append(exploration_bonus_rate)
+        
         # Periodic reporting
         if episode % 20 == 0:
             recent_rewards = results['episode_rewards'][-20:] if len(results['episode_rewards']) >= 20 else results['episode_rewards']
             avg_reward = np.mean([np.mean(ep_rew) for ep_rew in recent_rewards])
+            
+            # Calculate recent exploration metrics
+            recent_metrics = {
+                'action_entropy': np.mean(results['action_entropy'][-20:]) if len(results['action_entropy']) >= 20 else np.mean(results['action_entropy']),
+                'unique_positions': np.mean(results['unique_state_positions'][-20:]) if len(results['unique_state_positions']) >= 20 else np.mean(results['unique_state_positions']),
+                'exploration_bonus': np.mean(results['exploration_bonus_triggered'][-20:]) if len(results['exploration_bonus_triggered']) >= 20 else np.mean(results['exploration_bonus_triggered']),
+                'episode_length': np.mean(results['episode_lengths'][-20:]) if len(results['episode_lengths']) >= 20 else np.mean(results['episode_lengths'])
+            }
             
             print(f"[Episode {episode}] {env_info['name']}")
             print(f"  🏆 Extrinsic Rewards: {np.round(episode_rewards_list, 2)}")
             print(f"  🧠 Intrinsic Rewards: {np.round(episode_intrinsic_list, 2)}")
             print(f"  📊 Average Reward (last 20): {avg_reward:.2f}")
             print(f"  📚 Archive: {archive_stats['total_states']} states, {archive_stats['unique_cells']} cells")
+            print(f"  🎯 Action Diversity: {recent_metrics['action_entropy']:.3f}")
+            print(f"  🗺️ Unique Positions: {recent_metrics['unique_positions']:.1f}")
+            print(f"  ⚡ Curiosity Rate: {recent_metrics['exploration_bonus']:.3f}")
+            print(f"  ⏱️ Episode Length: {recent_metrics['episode_length']:.1f}")
+            print(f"  📈 Usage: Archive={archive_usage_count}/{episode+1}, Pops={archive_pop_count}")
             print(f"  🔄 Archive usage: {archive_usage_count}/{episode+1} episodes")
             print(f"  🗑️ Archive pops: {archive_pop_count} states removed")
             print(f"  🔍 Exploration noise: {exploration_noise:.3f}")
@@ -342,17 +466,26 @@ def run_maddpg_igo_explore(env_type="simple_spread", save_results=True, experime
     if save_results:
         os.makedirs('results', exist_ok=True)
         timestamp = int(time.time())
+        # Convert numpy types to native Python types for JSON serialization
+        serializable_results = convert_numpy_types(results)
         with open(f'results/{experiment_name}_{timestamp}.json', 'w') as f:
-            json.dump(results, f, indent=2)
+            json.dump(serializable_results, f, indent=2)
     
-    print(f"✅ MADDPG I-GO-Explore training completed in {results['training_time']:.2f} seconds")
+    print(f"✅ MADDPG {'+ I-GO-Explore' if enable_archive else 'Baseline'} training completed in {results['training_time']:.2f} seconds")
     print(f"📊 Final archive: {results['final_archive_stats']}")
     print(f"🎯 Environment: {env_info['name']}")
     print()
     
     return results
 
+
+def run_maddpg_baseline(env_type="simple_spread", save_results=True, experiment_name=None):
+    """Run MADDPG baseline (without I-GO-Explore archive) on specified environment"""
+    return run_maddpg_igo_explore(env_type, save_results, experiment_name, enable_archive=False)
+
+
 if __name__ == "__main__":
     import sys
     env_type = sys.argv[1] if len(sys.argv) > 1 else "simple_spread"
-    results = run_maddpg_igo_explore(env_type)
+    enable_archive = "--baseline" not in sys.argv
+    results = run_maddpg_igo_explore(env_type, enable_archive=enable_archive)

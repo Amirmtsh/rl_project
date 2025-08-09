@@ -13,11 +13,29 @@ from agents.ppo import PPOAgent
 from agents.icm import ICM
 from explorer.archive import StateArchive
 
-def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_name=None):
+def convert_numpy_types(obj):
+    """Convert numpy types to native Python types for JSON serialization"""
+    if isinstance(obj, np.integer):
+        return int(obj)
+    elif isinstance(obj, np.floating):
+        return float(obj)
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    elif isinstance(obj, dict):
+        return {key: convert_numpy_types(value) for key, value in obj.items()}
+    elif isinstance(obj, list):
+        return [convert_numpy_types(item) for item in obj]
+    else:
+        return obj
+
+def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_name=None, enable_archive=True):
     """Run I-GO-Explore with PPO agents on specified environment"""
     
     if experiment_name is None:
-        experiment_name = f"ppo_igo_explore_{env_type}"
+        if enable_archive:
+            experiment_name = f"ppo_igo_explore_{env_type}"
+        else:
+            experiment_name = f"ppo_baseline_{env_type}"
     
     # === Config ===
     EPISODES = 500 if env_type == "simple_spread" else 800  # More episodes for harder env
@@ -81,15 +99,17 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
         icm.to(device)
 
     # === Training Statistics ===
+    algorithm_name = 'PPO + I-GO-Explore' if enable_archive else 'PPO + ICM Baseline'
     results = {
-        'algorithm': 'PPO + I-GO-Explore',
+        'algorithm': algorithm_name,
         'environment': env_info,
         'config': {
             'episodes': EPISODES,
             'max_steps': MAX_STEPS,
             'alpha': ALPHA,
-            'archive_prob': ARCHIVE_PROB,
-            'curiosity_threshold': CURIOSITY_THRESHOLD
+            'archive_prob': ARCHIVE_PROB if enable_archive else 0.0,
+            'curiosity_threshold': CURIOSITY_THRESHOLD,
+            'enable_archive': enable_archive
         },
         'episodes': [],
         'episode_rewards': [],
@@ -100,7 +120,16 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
         'archive_pops': [],
         'policy_losses': [],
         'value_losses': [],
-        'training_time': 0
+        'training_time': 0,
+        # New exploration tracking metrics
+        'state_visitation_counts': [],  # Track how often we visit similar states
+        'action_entropy': [],  # Track action diversity per episode
+        'episode_lengths': [],  # Track how long episodes last
+        'reward_variance': [],  # Track reward variance within episodes
+        'exploration_bonus_triggered': [],  # Track when curiosity threshold is hit
+        'unique_state_positions': [],  # Track unique positions visited (environment specific)
+        'policy_entropy': [],  # Track policy entropy
+        'value_predictions': [],  # Track value function predictions
     }
     
     start_time = time.time()
@@ -109,13 +138,15 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
     step_count = 0
     total_steps = 0
     
-    print(f"🚀 Starting PPO I-GO-Explore training on {env_info['name']}")
+    print(f"🚀 Starting PPO {'+ I-GO-Explore' if enable_archive else 'Baseline'} training on {env_info['name']}")
     print(f"💻 Device: {device}")
+    print(f"📚 Archive: {'Enabled' if enable_archive else 'Disabled'}")
     print()
 
     for episode in range(EPISODES):
-        # I-GO-Explore: Archive-based exploration
-        use_archive = (episode > 10 and 
+        # I-GO-Explore: Archive-based exploration (only if archive is enabled)
+        use_archive = (enable_archive and
+                       episode > 10 and 
                        random.random() < ARCHIVE_PROB and 
                        len(archive.buffer) > 0)
         
@@ -144,6 +175,14 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
         episode_rewards = {agent: 0.0 for agent in agent_names}
         episode_intrinsic_rewards = {agent: 0.0 for agent in agent_names}
         episode_steps = 0
+        
+        # Exploration tracking for this episode
+        episode_actions = []  # Track all actions taken
+        episode_states = []   # Track all states visited  
+        episode_values = []   # Track value predictions
+        episode_entropies = [] # Track policy entropies
+        unique_positions = set()  # Track unique positions visited
+        exploration_bonus_count = 0  # Count curiosity threshold triggers
 
         # Reset rollouts for all agents
         for agent in agents:
@@ -158,10 +197,36 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
             actions = {}
             log_probs = {}
             values = {}
+            step_entropies = []
             
             for i, agent_name in enumerate(agent_names):
                 if agent_name in obs:
                     action, log_prob, value = agents[i].act(obs[agent_name])
+                    
+                    # Calculate policy entropy for exploration tracking
+                    try:
+                        # Get policy distribution to calculate entropy
+                        with torch.no_grad():
+                            obs_tensor = torch.FloatTensor(obs[agent_name]).unsqueeze(0)
+                            if action_type == "discrete":
+                                logits = agents[i].actor(obs_tensor)
+                                probs = torch.softmax(logits, dim=-1)
+                                entropy = -(probs * torch.log(probs + 1e-8)).sum().item()
+                            else:
+                                # For continuous actions, get the action distribution
+                                mean, log_std = agents[i].actor(obs_tensor)
+                                std = torch.exp(log_std)
+                                # Entropy for normal distribution: 0.5 * ln(2π * e * σ²)
+                                entropy = 0.5 * torch.log(2 * np.pi * np.e * std * std).sum().item()
+                            step_entropies.append(entropy)
+                    except Exception as e:
+                        # Fallback: use a simple measure of action randomness
+                        if action_type == "discrete":
+                            # For discrete, assume uniform distribution entropy as fallback
+                            step_entropies.append(np.log(act_dim))
+                        else:
+                            # For continuous, use a default entropy value
+                            step_entropies.append(1.0)
                     
                     # Ensure action has correct shape for continuous actions
                     if action_type == "continuous":
@@ -187,6 +252,42 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
                     actions[agent_name] = 0 if action_type == "discrete" else np.zeros(act_dim)
                     log_probs[agent_name] = 0
                     values[agent_name] = 0
+                    step_entropies.append(0.0)
+            
+            # Track actions and states for exploration analysis
+            episode_actions.append(list(actions.values()))
+            episode_states.append([obs[agent] for agent in agent_names if agent in obs])
+            episode_values.append(list(values.values()))
+            episode_entropies.extend(step_entropies)
+            
+            # Track unique positions (extract from observations)
+            try:
+                if env_type == "simple_spread":
+                    # For simple spread, agent positions are typically in the first 2-4 dimensions of observation
+                    for agent in agent_names:
+                        if agent in obs and len(obs[agent]) >= 2:
+                            # Extract position (usually first 2 dimensions are x, y coordinates)
+                            pos = tuple(np.round(obs[agent][:2], 1))  # Round to 1 decimal for discrete tracking
+                            unique_positions.add(pos)
+                elif env_type == "predator_prey":
+                    # For predator-prey, positions are also in the first dimensions
+                    for agent in agent_names:
+                        if agent in obs and len(obs[agent]) >= 2:
+                            # Extract position from observation
+                            pos = tuple(np.round(obs[agent][:2], 1))
+                            unique_positions.add(pos)
+                else:
+                    # Generic position tracking: use first 2 dimensions as position proxy
+                    for agent in agent_names:
+                        if agent in obs and len(obs[agent]) >= 2:
+                            pos = tuple(np.round(obs[agent][:2], 1))
+                            unique_positions.add(pos)
+            except Exception as e:
+                # If position extraction fails, use a hash of the full observation as a position proxy
+                for agent in agent_names:
+                    if agent in obs:
+                        obs_hash = hash(tuple(np.round(obs[agent], 2)))
+                        unique_positions.add(obs_hash)
 
             # Step environment
             next_obs, rewards, terminations, truncations, infos = env.step(actions)
@@ -251,11 +352,13 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
                     total_r, values[agent_name], done
                 )
 
-            # Add interesting states to archive
+            # Add interesting states to archive (only if archive is enabled)
             avg_intrinsic_reward = np.mean(list(intrinsic_rewards.values()))
             if avg_intrinsic_reward > CURIOSITY_THRESHOLD:
-                archive_score = avg_intrinsic_reward + episode_steps * 0.01
-                archive.add(get_state(env), archive_score, episode_steps)
+                exploration_bonus_count += 1
+                if enable_archive:
+                    archive_score = avg_intrinsic_reward + episode_steps * 0.01
+                    archive.add(get_state(env), archive_score, episode_steps)
 
             # Check if episode is done
             obs = next_obs
@@ -278,10 +381,11 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
                 results['policy_losses'].append(np.mean(policy_losses))
                 results['value_losses'].append(np.mean(value_losses))
         
-        # Also update at episode end if we have sufficient data
-        elif total_steps >= ROLLOUT_LENGTH:
+        # Also update if we have accumulated enough total steps across all agents
+        elif total_steps >= ROLLOUT_LENGTH and total_steps % ROLLOUT_LENGTH == 0:
             for i, agent in enumerate(agents):
-                agent.update()
+                if len(agent.observations) > 0:  # Only update if agent has data
+                    agent.update()
         
         # Record episode statistics
         episode_reward_list = [episode_rewards[agent] for agent in agent_names]
@@ -297,6 +401,55 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
         results['archive_size'].append(archive_stats['total_states'])
         results['unique_cells'].append(archive_stats['unique_cells'])
         
+        # Record new exploration metrics
+        results['episode_lengths'].append(episode_steps)
+        results['exploration_bonus_triggered'].append(exploration_bonus_count)
+        results['unique_state_positions'].append(len(unique_positions))
+        
+        # Calculate and record action entropy (diversity of actions taken)
+        if episode_actions:
+            # Flatten all actions and calculate diversity
+            all_actions = np.array(episode_actions).flatten()
+            if len(all_actions) > 0:
+                if action_type == "discrete":
+                    # For discrete actions, calculate entropy of action distribution
+                    unique_actions, counts = np.unique(all_actions, return_counts=True)
+                    action_probs = counts / counts.sum()
+                    action_entropy = -(action_probs * np.log(action_probs + 1e-8)).sum()
+                else:
+                    # For continuous actions, calculate variance as diversity measure
+                    action_entropy = np.var(all_actions)
+                results['action_entropy'].append(action_entropy)
+            else:
+                results['action_entropy'].append(0.0)
+        else:
+            results['action_entropy'].append(0.0)
+        
+        # Calculate and record reward variance within episode
+        if len(episode_reward_list) > 0:
+            reward_variance = np.var(episode_reward_list)
+            results['reward_variance'].append(reward_variance)
+        else:
+            results['reward_variance'].append(0.0)
+        
+        # Record policy entropy (average over episode)
+        if episode_entropies:
+            avg_policy_entropy = np.mean(episode_entropies)
+            results['policy_entropy'].append(avg_policy_entropy)
+        else:
+            results['policy_entropy'].append(0.0)
+        
+        # Record value predictions (average over episode)
+        if episode_values:
+            flat_values = [v for sublist in episode_values for v in sublist if isinstance(v, (int, float))]
+            if flat_values:
+                avg_value = np.mean(flat_values)
+                results['value_predictions'].append(avg_value)
+            else:
+                results['value_predictions'].append(0.0)
+        else:
+            results['value_predictions'].append(0.0)
+        
         # Periodic reporting
         if episode % 20 == 0:
             recent_rewards = results['episode_rewards'][-20:] if len(results['episode_rewards']) >= 20 else results['episode_rewards']
@@ -311,6 +464,27 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
             print(f"  🗑️ Archive pops: {archive_pop_count} states removed")
             print(f"  📈 Total steps collected: {total_steps}")
             
+            # Show exploration metrics
+            recent_indices = max(0, len(results['episode_lengths']) - 20)
+            recent_episode_lengths = results['episode_lengths'][recent_indices:]
+            recent_action_entropy = results['action_entropy'][recent_indices:]
+            recent_policy_entropy = results['policy_entropy'][recent_indices:]
+            recent_unique_positions = results['unique_state_positions'][recent_indices:]
+            recent_exploration_bonus = results['exploration_bonus_triggered'][recent_indices:]
+            
+            if recent_episode_lengths:
+                print(f"  🎯 Exploration Metrics (last 20 episodes):")
+                print(f"    Episode Length: {np.mean(recent_episode_lengths):.1f} ± {np.std(recent_episode_lengths):.1f}")
+                print(f"    Action Diversity: {np.mean(recent_action_entropy):.3f} ± {np.std(recent_action_entropy):.3f}")
+                print(f"    Policy Entropy: {np.mean(recent_policy_entropy):.3f} ± {np.std(recent_policy_entropy):.3f}")
+                print(f"    Unique Positions: {np.mean(recent_unique_positions):.1f} ± {np.std(recent_unique_positions):.1f}")
+                print(f"    Curiosity Triggers: {np.mean(recent_exploration_bonus):.1f}/episode")
+                
+                # Debug info for policy entropy
+                if episode == 20:  # Show debug info on first report
+                    print(f"    🐛 Debug - Last episode entropies: {episode_entropies[-5:] if episode_entropies else 'None'}")
+                    print(f"    🐛 Debug - Action type: {action_type}, Act dim: {act_dim}")
+            
             # Show PPO training stats if available
             if results['policy_losses']:
                 recent_policy_loss = np.mean(results['policy_losses'][-5:])
@@ -318,8 +492,17 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
                 print(f"  🧠 Policy Loss: {recent_policy_loss:.4f}, Value Loss: {recent_value_loss:.4f}")
             
             # Show rollout buffer status
-            rollout_sizes = [len(agent.observations) for agent in agents]
+            rollout_sizes = []
+            for agent in agents:
+                if hasattr(agent, 'observations'):
+                    rollout_sizes.append(len(agent.observations))
+                elif hasattr(agent, 'buffer') and hasattr(agent.buffer, '__len__'):
+                    rollout_sizes.append(len(agent.buffer))
+                else:
+                    rollout_sizes.append(0)
             print(f"  💾 Agent rollout sizes: {rollout_sizes}")
+            print(f"  📊 Total collected steps: {total_steps}")
+            print(f"  🔄 Updates performed: {len(results['policy_losses'])}")
             print()
     
     env.close()
@@ -332,17 +515,26 @@ def run_ppo_igo_explore(env_type="simple_spread", save_results=True, experiment_
     if save_results:
         os.makedirs('results', exist_ok=True)
         timestamp = int(time.time())
+        # Convert numpy types to native Python types for JSON serialization
+        serializable_results = convert_numpy_types(results)
         with open(f'results/{experiment_name}_{timestamp}.json', 'w') as f:
-            json.dump(results, f, indent=2)
+            json.dump(serializable_results, f, indent=2)
     
-    print(f"✅ PPO I-GO-Explore training completed in {results['training_time']:.2f} seconds")
+    print(f"✅ PPO {'+ I-GO-Explore' if enable_archive else 'Baseline'} training completed in {results['training_time']:.2f} seconds")
     print(f"📊 Final archive: {results['final_archive_stats']}")
     print(f"🎯 Environment: {env_info['name']}")
     print()
     
     return results
 
+
+def run_ppo_baseline(env_type="simple_spread", save_results=True, experiment_name=None):
+    """Run PPO baseline (without I-GO-Explore archive) on specified environment"""
+    return run_ppo_igo_explore(env_type, save_results, experiment_name, enable_archive=False)
+
+
 if __name__ == "__main__":
     import sys
     env_type = sys.argv[1] if len(sys.argv) > 1 else "simple_spread"
-    results = run_ppo_igo_explore(env_type)
+    enable_archive = "--baseline" not in sys.argv
+    results = run_ppo_igo_explore(env_type, enable_archive=enable_archive)

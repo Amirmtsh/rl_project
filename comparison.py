@@ -11,21 +11,24 @@ import matplotlib.pyplot as plt
 from datetime import datetime
 
 # Import training functions
-from train_maddpg import run_maddpg_igo_explore
-from train_ppo import run_ppo_igo_explore
+from train_maddpg_multi import run_maddpg_igo_explore
+from train_ppo_multi import run_ppo_igo_explore
 
-def compare_algorithms(num_runs=3, episodes=500):
+def compare_algorithms(num_runs=3, episodes=500, enable_archive=True, env_type="simple_spread"):
     """
     Compare I-GO-Explore with MADDPG vs PPO across multiple runs
     
     Args:
         num_runs (int): Number of independent runs for each algorithm
         episodes (int): Number of episodes per run
+        enable_archive (bool): Whether to use I-GO-Explore archive system
+        env_type (str): Environment type to test on
     """
-    print("="*60)
-    print("I-GO-EXPLORE ALGORITHM COMPARISON")
-    print("MADDPG vs PPO on Multi-Agent Particle Environment")
-    print("="*60)
+    archive_str = "with I-GO-Explore" if enable_archive else "Baseline"
+    print("="*70)
+    print(f"ALGORITHM COMPARISON - {archive_str.upper()}")
+    print(f"MADDPG vs PPO on {env_type} environment")
+    print("="*70)
     
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     comparison_results = {
@@ -33,22 +36,27 @@ def compare_algorithms(num_runs=3, episodes=500):
         'config': {
             'num_runs': num_runs,
             'episodes': episodes,
-            'environment': 'simple_spread_v3'
+            'environment': env_type,
+            'enable_archive': enable_archive,
+            'archive_type': 'I-GO-Explore' if enable_archive else 'Baseline'
         },
         'maddpg_results': [],
         'ppo_results': []
     }
     
     # Run MADDPG experiments
-    print(f"\n🔵 Running MADDPG + I-GO-Explore ({num_runs} runs)...")
+    algorithm_label = f"MADDPG {'+ I-GO-Explore' if enable_archive else 'Baseline'}"
+    print(f"\n🔵 Running {algorithm_label} ({num_runs} runs)...")
     for run in range(num_runs):
         print(f"\n--- MADDPG Run {run + 1}/{num_runs} ---")
         start_time = time.time()
         
         try:
             results = run_maddpg_igo_explore(
+                env_type=env_type,
                 save_results=False,
-                experiment_name=f"maddpg_run_{run+1}"
+                experiment_name=f"maddpg_run_{run+1}",
+                enable_archive=enable_archive
             )
             results['run_id'] = run + 1
             results['wall_time'] = time.time() - start_time
@@ -64,15 +72,18 @@ def compare_algorithms(num_runs=3, episodes=500):
             continue
     
     # Run PPO experiments
-    print(f"\n🟠 Running PPO + I-GO-Explore ({num_runs} runs)...")
+    algorithm_label = f"PPO {'+ I-GO-Explore' if enable_archive else 'Baseline'}"
+    print(f"\n🟠 Running {algorithm_label} ({num_runs} runs)...")
     for run in range(num_runs):
         print(f"\n--- PPO Run {run + 1}/{num_runs} ---")
         start_time = time.time()
         
         try:
             results = run_ppo_igo_explore(
+                env_type=env_type,
                 save_results=False,
-                experiment_name=f"ppo_run_{run+1}"
+                experiment_name=f"ppo_run_{run+1}",
+                enable_archive=enable_archive
             )
             results['run_id'] = run + 1
             results['wall_time'] = time.time() - start_time
@@ -478,7 +489,20 @@ def generate_report(comparison_results, analysis, timestamp):
 
 def main():
     """Main function to run the comparison"""
-    print("I-GO-Explore Algorithm Comparison")
+    import sys
+    
+    # Parse command line arguments
+    env_type = "simple_spread"
+    enable_archive = True
+    
+    if len(sys.argv) > 1:
+        env_type = sys.argv[1]
+    if "--baseline" in sys.argv:
+        enable_archive = False
+    
+    archive_mode = "I-GO-Explore" if enable_archive else "Baseline"
+    print(f"Algorithm Comparison - {archive_mode}")
+    print(f"Environment: {env_type}")
     print("Choose an option:")
     print("1. Quick comparison (1 run each)")
     print("2. Standard comparison (3 runs each)")
@@ -490,22 +514,22 @@ def main():
     choice = input("Enter choice (1-6): ").strip()
     
     if choice == '1':
-        compare_algorithms(num_runs=1, episodes=200)
+        compare_algorithms(num_runs=1, episodes=200, enable_archive=enable_archive, env_type=env_type)
     elif choice == '2':
-        compare_algorithms(num_runs=3, episodes=500)
+        compare_algorithms(num_runs=3, episodes=500, enable_archive=enable_archive, env_type=env_type)
     elif choice == '3':
-        compare_algorithms(num_runs=5, episodes=500)
+        compare_algorithms(num_runs=5, episodes=500, enable_archive=enable_archive, env_type=env_type)
     elif choice == '4':
         num_runs = int(input("Number of runs per algorithm: "))
         episodes = int(input("Episodes per run: "))
-        compare_algorithms(num_runs=num_runs, episodes=episodes)
+        compare_algorithms(num_runs=num_runs, episodes=episodes, enable_archive=enable_archive, env_type=env_type)
     elif choice == '5':
-        run_maddpg_igo_explore()
+        run_maddpg_igo_explore(env_type=env_type, enable_archive=enable_archive)
     elif choice == '6':
-        run_ppo_igo_explore()
+        run_ppo_igo_explore(env_type=env_type, enable_archive=enable_archive)
     else:
         print("Invalid choice. Running standard comparison...")
-        compare_algorithms(num_runs=3, episodes=500)
+        compare_algorithms(num_runs=3, episodes=500, enable_archive=enable_archive, env_type=env_type)
 
 if __name__ == "__main__":
     main()
